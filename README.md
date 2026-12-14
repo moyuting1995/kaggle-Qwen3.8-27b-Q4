@@ -1,315 +1,129 @@
-# 🧠 Free LLM Server — Qwen3.8 on Kaggle GPU
+# Qwen3.8-27B Q4_K_M · 160K 上下文 · MTP 投机解码（Kaggle 双 T4）
 
-Run a **multimodal LLM server** (text + images) on a free Kaggle GPU and connect to it from any machine — no local GPU, no paid plan required.
+在 Kaggle 免费双 T4（30 GiB）上跑 **Qwen3.8-27B Q4_K_M**，上下文 **160K**，KV cache 用 **q8_0**，
+并开启 **MTP 投机解码**（multi-token prediction）提升生成速度。
 
-> **Model:** Qwen3.8-27B · **Quant:** Q5_K_M (20.1 GB) · **Backend:** llama.cpp · **Tunnel:** Cloudflare
-
----
-
-## How it works
-
-```mermaid
-graph LR
-    subgraph Kaggle["🖥️ Kaggle GPU Server"]
-        llama["llama-server\nOpenAI-Compatible API\nlocalhost:8080"]
-        model["Qwen3.8 27B\nQ5_K_M · 20 GB\nmmproj vision projector"]
-    end
-
-    cf["☁️ Cloudflare Tunnel\nhttps://xxxx.trycloudflare.com"]
-
-    subgraph Client["💻 Your Machine"]
-        chat["chat.py"]
-        sdk["Python SDK · LangChain"]
-        webui["Open WebUI · Any client"]
-    end
-
-    Kaggle -->|"tunnel"| cf
-    cf -->|"HTTPS"| Client
-```
-
-The server exposes a standard **OpenAI-compatible API** (`/v1/chat/completions`).
-Any client that works with OpenAI works here — just point it to the Cloudflare URL.
+对外暴露 OpenAI 兼容 API：`https://xxxx.trycloudflare.com/v1`，任何 OpenAI 客户端直接接。
 
 ---
 
-## Why these tools?
+## 为什么是这个组合
 
-| Tool | Role | Why not the alternative? |
+| 项目 | 选择 | 原因 |
 |---|---|---|
-| `llama.cpp` | Inference engine | More precise GPU control (`-ngl`), less memory overhead than wrappers |
-| Cloudflare Tunnel | Public URL | Ngrok has request limits and cuts long token streams |
-| Kaggle | Free GPU | Colab disconnects after ~1.5h; Kaggle runs 12h straight |
+| 模型 | `qtum/Qwen3.8-27B-GGUF` 的 `Qwen3.8-27B-Q4_K_M.gguf`（16.53 GiB） | 只有上游仓库带 MTP head；`Uncensored` 系列没有 |
+| 上下文 | 163840（160K） | 显存与 prefill 时间的平衡点 |
+| KV cache | `q8_0` | 160K 时 5.31 GiB，f16 要 10.7 GiB 装不下 |
+| MTP | `mtp-Qwen3.8-27B-Q8_0.gguf`（2.95 GiB） | 一次前向出多个 token，实测 1.5–1.8 倍 |
+| 分片 | 交给 llama.cpp 的 `--fit` | 自动按两卡可用显存分配，不需要手调 `--tensor-split` |
+
+### 显存账（双 T4 约 30.2 GiB）
+
+```
+Q4_K_M 权重        15.66
+mmproj              0.59
+MTP head (Q8_0)     2.95
+KV 160K (q8_0)      5.31
+CUDA 缓冲           ~2.0
+──────────────────────────
+合计               26.51 GiB   余量 3.7 GiB
+```
+
+`ORIG` 注意：mmproj 和 MTP head 默认都落在 device 0，如果手动写死 `--tensor-split` 反而会让
+llama.cpp 放弃自动分配。这里刻意**不写** `--tensor-split`，由 `--fit`（默认开启）处理。
 
 ---
 
-## Repository structure
+## 三步跑起来
+
+### 1. 建模型数据集（跑一次）
+
+`1_setup_dataset.ipynb`，Internet ON，不需要 GPU。
+
+下载三个文件并打包成私有 Kaggle Dataset `qwen38-27b-q4-k-m-gguf`：
+
+| 文件 | 大小 |
+|---|---:|
+| `Qwen3.8-27B-Q4_K_M.gguf` | 16.53 GiB |
+| `mmproj-Qwen3.8-27B-Q8_0.gguf` | 0.59 GiB |
+| `mtp-Qwen3.8-27B-Q8_0.gguf` | 2.95 GiB |
+
+### 2. 编译 llama.cpp（跑一次）
+
+`1b_setup_llama.ipynb`，GPU T4 x2 + Internet ON，约 26 分钟，产出 `llama-cpp-bin` 数据集。
+
+MTP 投机解码需要较新的 llama.cpp（含 `--spec-type draft-mtp`）。如果你的 `llama-cpp-bin`
+是 2025 年之前编译的，重新跑一次这个 notebook。
+
+### 3. 起服务
+
+`2_run_server.ipynb`：GPU T4 x2 + Internet ON，**Add Input 挂上两个数据集**（`qwen38-27b-q4-k-m-gguf`
+和 `llama-cpp-bin`），Run All。
+
+输出的关键日志：
 
 ```
-📁 kaggle-llm-server/
-├── 📓 1_setup_dataset.ipynb    ← Run once: downloads model → Kaggle Dataset
-├── 📓 1b_setup_llama.ipynb     ← Run once: compiles llama.cpp → Kaggle Dataset
-├── 📓 2_run_server.ipynb       ← Run each session: starts server + tunnel
-├── 🐍 chat.py                  ← Optional: interactive CLI client with multimodal
-└── 📄 README.md
+Configuration validated
+   model file   : .../Qwen3.8-27B-Q4_K_M.gguf
+   mmproj       : .../mmproj-Qwen3.8-27B-Q8_0.gguf
+   mtp head     : .../mtp-Qwen3.8-27B-Q8_0.gguf
+   context size : 163840
 ```
 
----
+启动参数（由 notebook 拼出）：
 
-## Quick start
-
-1. Run 1_setup_dataset.ipynb once with Internet enabled and no accelerator. It downloads the Q5_K_M model and Q8_0 vision projector from Hugging Face, then uploads them into your private Kaggle Dataset.
-2. Run 1b_setup_llama.ipynb once with GPU T4 x2. It builds the current llama.cpp server and saves the binaries as another Kaggle Dataset.
-3. Run 2_run_server.ipynb with both datasets attached and GPU T4 x2 selected.
-
-After step 1, model files are read from the attached Kaggle Dataset at startup. The server notebook does not download model weights again.
-
-## Setup (one time only)
-
-### Step 1 - Download the model
-
-1. Open Kaggle and create a notebook.
-2. Upload 1_setup_dataset.ipynb.
-3. Turn Internet on; no GPU is needed for this step.
-4. Fill in your Kaggle username in the configuration cell.
-5. Run all cells.
-
-The notebook downloads Qwen3.8-27B-Q5_K_M.gguf (about 20.1 GB) and mmproj-Qwen3.8-27B-Q8_0.gguf (about 629 MB) from qtum/Qwen3.8-27B-GGUF on Hugging Face. It uses huggingface_hub with hf-xet high-performance transfers, then creates or updates a private Kaggle Dataset.
-
-The actual download time depends on Kaggle's network route to Hugging Face; the notebook prints elapsed time. This is a one-time transfer. Later server sessions mount the Kaggle Dataset and do not fetch the weights from Hugging Face.
-
-### Step 2 - Build llama.cpp
-
-1. Upload 1b_setup_llama.ipynb to Kaggle.
-2. Turn Internet on and select GPU T4 x2.
-3. Fill in your Kaggle username.
-4. Run all cells.
-
-The notebook builds the latest llama.cpp from source and creates a Kaggle Dataset with the server binaries. Run this step once, and again after updating llama.cpp.
-
-## Running the server
-
-1. Open 2_run_server.ipynb in Kaggle.
-2. Select GPU T4 x2 and turn Internet on for Cloudflare Tunnel.
-3. Attach your qwen38-27b-q5-k-m-gguf and llama-cpp-bin Datasets as inputs.
-4. Fill in your Kaggle username and run all cells.
-5. Copy the Cloudflare URL printed in the output.
-
-The server is configured for a 65,536-token context, one parallel slot, and Q8_0 KV cache, so a single request can use the full 64K context with less cache memory. The model supports a longer native context, but the Kaggle setup intentionally uses 64K.
-
-Select GPU T4 x2 for this Q5_K_M configuration. One T4 has less VRAM than the model weights alone, so it must offload layers to system RAM and will run more slowly.
-
-## Connecting your client
-
-The server speaks the **OpenAI API protocol**. Use any compatible client:
-
-**Open WebUI**
 ```
-Settings → Connections → OpenAI API
-URL: https://xxxx.trycloudflare.com/v1
-Key: none
-```
-
-**Chatbox / LM Studio / any client**
-```
-API Host : https://xxxx.trycloudflare.com
-Model    : qwen3.8-27b
-```
-
-**Python (openai SDK)**
-```python
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="https://xxxx.trycloudflare.com/v1",
-    api_key="none",
-)
-response = client.chat.completions.create(
-    model="qwen3.8-27b",
-    messages=[{"role": "user", "content": "Hello!"}],
-)
-print(response.choices[0].message.content)
-```
-
-**chat.py — included CLI client (text + images)**
-```bash
-# Install
-pip install openai
-
-# Direct answers (fast)
-python chat.py --url https://xxxx.trycloudflare.com
-
-# Thinking mode (step-by-step reasoning, slower)
-python chat.py --url https://xxxx.trycloudflare.com --thinking
-```
-
-Commands during conversation:
-```
-/image path/to/photo.jpg   → send an image with your next message
-/clear                     → reset conversation history
-/history                   → show current conversation
-/exit                      → quit
-```
-
-**With an image (multimodal) — Python**
-```python
-import base64
-
-with open("photo.jpg", "rb") as f:
-    image_b64 = base64.b64encode(f.read()).decode()
-
-response = client.chat.completions.create(
-    model="qwen3.8-27b",
-    messages=[{
-        "role": "user",
-        "content": [
-            {"type": "text", "text": "What's in this image?"},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
-        ]
-    }],
-)
+llama-server --model Qwen3.8-27B-Q4_K_M.gguf
+  --spec-type draft-mtp --spec-draft-model mtp-Qwen3.8-27B-Q8_0.gguf
+  --mmproj mmproj-Qwen3.8-27B-Q8_0.gguf
+  --n-gpu-layers 999 --ctx-size 163840 --parallel 1
+  --cache-type-k q8_0 --cache-type-v q8_0
+  --flash-attn on --fit-print on --jinja
 ```
 
 ---
 
-## Thinking mode
+## 速度预期
 
-Qwen3.8 is a **hybrid reasoning model** — it can either answer directly or think step-by-step before answering. The mode is controlled **per request**, not at the server level. No restart needed to switch.
+| 场景 | t/s |
+|---|---:|
+| 短上下文 + MTP | 24–28 |
+| 160K 填满 + MTP | 18–22 |
+| 不开 MTP（对照） | 13–15 |
 
-### How it works
-
-When thinking is enabled, the model produces a hidden reasoning trace before its final answer. The server strips the trace and returns only the final answer by default.
-
-The mode is passed as an extra parameter in the request body: `chat_template_kwargs`.
-
-### With chat.py
-
-```bash
-python chat.py --url https://xxxx.trycloudflare.com             # direct
-python chat.py --url https://xxxx.trycloudflare.com --thinking  # thinking
-```
-
-### With the OpenAI Python SDK
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="https://xxxx.trycloudflare.com/v1", api_key="none")
-
-# Direct mode
-response = client.chat.completions.create(
-    model="qwen3.8-27b",
-    messages=[{"role": "user", "content": "Your question"}],
-    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-    temperature=0.7,
-    top_p=0.8,
-)
-
-# Thinking mode
-response = client.chat.completions.create(
-    model="qwen3.8-27b",
-    messages=[{"role": "user", "content": "Your question"}],
-    extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-    temperature=1.0,   # recommended for thinking mode
-    top_p=0.95,
-)
-```
-
-### With LangChain
-
-```python
-from langchain_openai import ChatOpenAI
-
-# Direct mode
-llm = ChatOpenAI(
-    base_url="https://xxxx.trycloudflare.com/v1",
-    api_key="none",
-    model="qwen3.8-27b",
-    temperature=0.7,
-    model_kwargs={
-        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-        "top_p": 0.8,
-    },
-)
-
-# Thinking mode
-llm_thinking = ChatOpenAI(
-    base_url="https://xxxx.trycloudflare.com/v1",
-    api_key="none",
-    model="qwen3.8-27b",
-    temperature=1.0,
-    model_kwargs={
-        "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
-        "top_p": 0.95,
-    },
-)
-```
-
-### With curl
-
-```bash
-# Direct mode
-curl https://xxxx.trycloudflare.com/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen3.8-27b",
-    "temperature": 0.7,
-    "top_p": 0.8,
-    "chat_template_kwargs": {"enable_thinking": false},
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-
-# Thinking mode
-curl https://xxxx.trycloudflare.com/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen3.8-27b",
-    "temperature": 1.0,
-    "top_p": 0.95,
-    "chat_template_kwargs": {"enable_thinking": true},
-    "messages": [{"role": "user", "content": "Solve this step by step..."}]
-  }'
-```
-
-### Recommended parameters per mode
-
-| Parameter | Direct mode | Thinking mode |
-|---|---|---|
-| `temperature` | `0.7` | `1.0` |
-| `top_p` | `0.8` | `0.95` |
-| `enable_thinking` | `false` | `true` |
-
-> **Rule of thumb:** Direct mode for chat, coding, and quick questions. Thinking mode for complex reasoning, math, and analysis tasks.
+首次把 160K 上下文灌满时，prefill 约 **9 分钟**（T4 上 27B Q4 的 prefill 速度约 300 t/s）。
+这是长上下文最疼的地方：一次塞一本书、后面多轮提问没问题，但别每轮都重开。
 
 ---
 
-## GPU & performance
+## 隧道
 
-Use GPU T4 x2 for Qwen3.8-27B Q5_K_M with a 64K context. The model weights are about 20.1 GB, and the vision projector and context cache require additional memory. The server uses one parallel slot to reserve the configured context for one request.
+`TUNNEL_MODE = "auto"` 依次尝试：自有 relay → cloudflared（QUIC 被 429 时自动换 HTTP/2）
+→ pinggy → serveo → localtunnel。
 
-A single T4 has less VRAM than the model files, so llama.cpp will use system RAM for some layers. Actual speed depends on the GPUs Kaggle assigns, prompt length, and network latency through the tunnel; this repository does not promise a fixed tokens-per-second rate.
+自有 relay 的 IP 不写死，从 `relay.txt` 读：
 
-## Kaggle session notes
+```
+https://raw.githubusercontent.com/moyuting1995/kaggle-Qwen3.8-27b-Q4/main/relay.txt
+```
 
-The model and llama.cpp binaries persist in Kaggle Datasets between notebook sessions. When a session ends, attach the same datasets and start 2_run_server.ipynb again; it will not download the model weights again. Session duration and background-run options vary by account, so use the current option available in your Kaggle notebook.
-
-## Updating llama.cpp
-
-Re-run `1b_setup_llama.ipynb`. Cell 4 detects the existing dataset and creates a new version automatically.
+换中继机器只改这个文件。中继侧用 `relay-kit/` 里的 kit 一键配置（见 `relay-kit/README.md`）。
 
 ---
 
-## Troubleshooting
+## 常见问题
 
-**Dataset not found at startup**
-Make sure your model Dataset and llama-cpp-bin are attached as notebook inputs, and that KAGGLE_USERNAME and DATASET_NAME match the dataset paths.
+**`libcudart.so.12: cannot open shared object file`**
+→ Cell 3 会 pip 装 `nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12`，确保 Internet ON。
 
-**Server fails while loading**
-Select GPU T4 x2, confirm that 1b_setup_llama.ipynb was run recently, and inspect /tmp/llama-server.log. The 64K context needs memory beyond the model weights.
+**`unknown speculative type: mtp`**
+→ 参数值必须是 `draft-mtp`（带连字符），不是 `mtp`。另外 llama.cpp 太旧也会不认，重跑 1b。
 
-**Slow responses**
-Check the GPU names printed by the notebook. A single T4 uses CPU/RAM offload for this Q5_K_M model. Long prompts also take longer to process.
+**`CUDA error: out of memory (device 0)`**
+→ 总显存够但单卡爆了。把 `CTX_SIZE` 降到 131072，或从启动命令里删掉 `--mmproj`（纯文本不需要）。
 
-## License
+**启动日志里看不到 `draft-mtp`**
+→ MTP head 没挂上。检查数据集里是否有 `mtp-Qwen3.8-27B-Q8_0.gguf`，Cell 1 会打印 `mtp head :` 那行。
 
-MIT — do whatever you want with this.
-The repository code is MIT licensed. The Qwen3.8-27B model and the selected GGUF repo declare Apache 2.0: [qtum/Qwen3.8-27B-GGUF](https://huggingface.co/qtum/Qwen3.8-27B-GGUF).
+**速度没变化**
+→ 投机解码对结构化输出（代码、JSON）接受率高，对闲聊低。用生成代码测才看得出差距。
