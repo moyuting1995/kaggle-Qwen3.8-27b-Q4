@@ -20,6 +20,22 @@
 
 **不是**旧版的 64K / Q5_K_M / 独立 `mtp-Qwen3.8-27B-Q8_0.gguf`。当前模型的 MTP 张量已嵌入主 GGUF。
 
+## 新开 Kaggle Notebook：Input 只挂这两项，不要猜文件
+
+换到全新的 Notebook 时，模型文件根本不需要你手动挑。**你只需要在右侧 `Input → Add Input → Datasets` 里按完整名字添加下面两个数据集（整个数据集，不是里面的单个文件）**，剩下的路径查找、文件校验和启动都交给 `2_run_server.ipynb`：
+
+| 在 Datasets 搜这个完整名字 | 用途 | 是否必需 |
+|---|---|---|
+| `herminenliu/davidau-qwen3-8-27b-uncensored-mtp-gguf` | 里面包含主模型 `Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q4_K_M.gguf`；同目录的 `mmproj-F16.gguf` 也已包含 | 必需 |
+| `tahsinekajolasalami/llama-cpp-bin` | 已编译好的 `llama-server` 运行时；脚本会优先选含 `sm_75` 的 T4 版本 | 必需 |
+
+- **不要**去搜索框里挑一个 `.gguf`、`.bin` 或 `llama-server` 文件；按上表添加**整个数据集**，文件由脚本在 `/kaggle/input` 下递归查找。
+- **不需要**第三个数据集，不需要单独找 MTP/draft 模型，也不需要 `1_setup_dataset.ipynb` 或 `1b_setup_llama.ipynb`。MTP 已嵌入主 GGUF；`mmproj` 对当前纯文本用法是可选的。
+- 不要换成名字相近的旧模型（64K/Q5_K_M）或自选量化版本；如搜索结果很多，认准**发布者 + 数据集 slug 的完整组合**。
+- 同时确认 Notebook 的 Session options 为 **GPU T4 ×2**、**Internet ON**。
+- 添加后就按顺序 Run All。Cell 1 打印 `Configuration validated` 及实际的 `model dir` / `llama.cpp` 路径即说明挂载正确；若挂了其他文件，脚本会报错并点名缺少的模型或运行时，不会随便加载一个猜中的文件。
+- 每次新建 Notebook 都要重新添加 Input（Kaggle 不会从旧 Notebook 自动继承）。
+
 ## 内存回退顺序
 
 1. 160K + MTP + draft q8 + 全 GPU + 默认 compute batch。
